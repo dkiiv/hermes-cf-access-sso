@@ -1,0 +1,29 @@
+name: cf-access-sso
+version: 1.0.0
+description: "Passwordless dashboard login behind Cloudflare Access. Verifies the Cf-Access-Jwt-Assertion header that Access forwards (team certs, pinned iss and aud, email allowlist) and hands it to the dashboard auth gate as the session. Additive: the password provider stays as the fallback for requests that arrive without an Access identity."
+author: "dkiiv"
+kind: backend
+requires_hermes: ">=0.22.5"
+
+config_schema:
+  mode:
+    type: string
+    description: "observe (verify + log, inject nothing; default) | enforce (inject verified assertions) | off"
+  team_domain:
+    type: string
+    description: "Cloudflare Access team domain, e.g. myteam.cloudflareaccess.com (a bare team name is expanded)"
+  audience:
+    type: array
+    description: "Accepted aud values (the Access application's AUD tag). Required for enforce. Copy it from the Access app, or read it from an observe log line"
+  allowed_emails:
+    type: array
+    description: "Emails allowed to hold a dashboard session. Required for enforce unless allow_any_email is true"
+  allow_any_email:
+    type: boolean
+    description: "Let any identity the Access policy admits in. Off by default; only sensible when the Access policy is itself the boundary"
+  capture_raw_header:
+    type: boolean
+    description: "DEBUG ONLY: write the full assertion to the plugin log so it can be replayed with curl. A live credential while enabled"
+  log_file:
+    type: string
+    description: "Override the JSONL event log (default <HERMES_HOME>/logs/cf-access-sso.log)"

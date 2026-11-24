@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out Hermes Agent v0.22.5
+        run: git clone --depth 1 --branch v0.22.5 https://github.com/NousResearch/hermes-agent hermes-agent
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Hermes (locked) and pytest
+        run: |
+          cd hermes-agent
+          uv sync --frozen -p 3.14
+          uv pip install -p .venv/bin/python pytest
+
+      - name: Run tests
+        run: hermes-agent/.venv/bin/python -m pytest tests -q -p no:cacheprovider
