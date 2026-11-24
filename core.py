@@ -273,6 +273,34 @@ class VerificationError(Exception):
         self.transport = transport
 
 
+#: PyJWT's message when the JWKS was fetched fine but holds no key for the
+#: token's ``kid`` (PyJWKClient.get_signing_key raises a bare PyJWKClientError).
+_KID_MISS = "Unable to find a signing key that matches"
+
+
+def _is_transport_failure(exc: BaseException) -> bool:
+    """True only when the team's key endpoint could not be used at all.
+
+    Everything else is "not my token": a bearer that is not a JWT (DecodeError),
+    an empty key set (PyJWKSetError), or a well-formed JWT whose ``kid`` the team
+    never issued. Those must make ``verify_session`` return None (HTTP 401), not
+    raise ProviderError (HTTP 503 "provider unreachable"). Same classification
+    as hermes-agent's ``classify_jwks_lookup_error`` after issue #136773.
+    """
+    import jwt
+
+    if isinstance(exc, jwt.PyJWKClientConnectionError):
+        return True
+    if isinstance(exc, (jwt.DecodeError, jwt.PyJWKSetError)):
+        return False
+    if isinstance(exc, jwt.PyJWKClientError):
+        return not str(exc).startswith(_KID_MISS)  # a kid miss is foreign; anything else is a bad JWKS
+    if isinstance(exc, jwt.InvalidTokenError):
+        return False
+    name = type(exc).__name__
+    return "Connection" in name or "Timeout" in name
+
+
 def verify_assertion(token: str, *, require_audience: bool = True) -> dict[str, Any]:
     """Verified claims of a Cloudflare Access assertion.
 
@@ -296,14 +324,8 @@ def verify_assertion(token: str, *, require_audience: bool = True) -> dict[str, 
     try:
         signing_key = client.get_signing_key_from_jwt(token)
     except Exception as exc:
-        # Only a genuine transport failure is an outage. A bearer that is not a
-        # JWT at all (a probe, a foreign token, garbage in the cookie) is simply
-        # "not my token". Classifying it as transport turned junk requests into
-        # HTTP 503s (the same failure as hermes-agent issue #94558).
-        transport = type(exc).__name__ in ("PyJWKClientConnectionError", "PyJWKClientError") \
-            or "Connection" in type(exc).__name__ or "Timeout" in type(exc).__name__
         raise VerificationError(f"jwks lookup failed: {type(exc).__name__}: {exc}",
-                                transport=transport) from exc
+                                transport=_is_transport_failure(exc)) from exc
 
     options: dict[str, Any] = {"require": ["exp", "iat", "iss", "sub"]}
     audience = cfg["audience"]

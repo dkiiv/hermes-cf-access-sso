@@ -3,7 +3,7 @@
   "label": "Cloudflare Access SSO",
   "description": "Passwordless dashboard login from the Cloudflare Access identity (no UI; backend auth provider + request bridge)",
   "icon": "Shield",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "entry": "dist/index.js",
   "api": "api.py"
 }

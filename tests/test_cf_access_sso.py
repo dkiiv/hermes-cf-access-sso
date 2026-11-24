@@ -360,6 +360,53 @@ def test_session_carries_the_assertion_and_no_refresh_token():
 
 
 
+# --------------------------------------------------------------------- key lookup failures
+
+
+class _RaisingClient:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def get_signing_key_from_jwt(self, token: str):  # noqa: ARG002
+        raise self._exc
+
+
+def _lookup_error(exc: Exception):
+    _setup()
+    core._jwks_client = lambda: _RaisingClient(exc)
+    try:
+        core.verify_assertion(_token())
+    except core.VerificationError as err:
+        return err
+    raise AssertionError("lookup failure was accepted")
+
+
+def test_unknown_kid_is_foreign_not_an_outage():
+    """A healthy key set without the token's kid means "not my token" (401), not
+    "provider unreachable" (503). PyJWT raises a bare PyJWKClientError for it."""
+    err = _lookup_error(jwt.PyJWKClientError('Unable to find a signing key that matches: "forged"'))
+    assert err.transport is False
+    assert core.build_provider().verify_session(access_token=_token()) is None
+
+
+def test_unreachable_key_endpoint_is_an_outage():
+    from hermes_cli.dashboard_auth import ProviderError
+
+    err = _lookup_error(jwt.PyJWKClientConnectionError("Fail to fetch data from the url"))
+    assert err.transport is True
+    try:
+        core.build_provider().verify_session(access_token=_token())
+    except ProviderError:
+        return
+    raise AssertionError("a JWKS outage must surface as ProviderError, not 'logged out'")
+
+
+def test_not_a_jwt_and_empty_key_set_are_foreign():
+    assert _lookup_error(jwt.DecodeError("Not enough segments")).transport is False
+    assert _lookup_error(jwt.PyJWKSetError("The JWK Set did not contain any keys")).transport is False
+    assert _lookup_error(jwt.PyJWKClientError("The JWKS endpoint did not return a JSON object")).transport is True
+
+
 # --------------------------------------------------------------------- settings
 
 

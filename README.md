@@ -206,6 +206,15 @@ assertion on 2026-11-05:
 | the public URL without signing in to Access | 302 to the Access login |
 | the password login | still works (a wrong password gets 401) |
 
+Checked again on 2026-11-24 after deploying 1.0.1:
+
+| Request | Result |
+|---|---|
+| `/api/sessions` with a forged assertion header (valid JWT, unknown signing key) | 401, `reject` logged |
+| `/api/sessions` with that token in the session cookie | 401 (1.0.0 answered 503, see Changes) |
+| `/` with no assertion | 302 to `/login` |
+| the public URL without signing in to Access | 302 to the Access login |
+
 `hermes plugins validate` passes. It warns about the `hermes_cli.web_server`
 import described above.
 
@@ -221,7 +230,7 @@ With an existing Hermes install:
 PYTHONPATH=~/.hermes/hermes-agent ~/.hermes/hermes-agent/venv/bin/python tests/test_cf_access_sso.py
 ```
 
-The file runs without pytest and prints `31 passed, 0 failed`. With pytest
+The file runs without pytest and prints `34 passed, 0 failed`. With pytest
 available:
 
 ```bash
@@ -245,6 +254,16 @@ hermes-agent/.venv/bin/python -m pytest tests -q
   the log.
 - One Access application per dashboard. Several `aud` values are accepted, but
   they all have to belong to one team.
+
+## Changes
+
+- **1.0.1** (2026-11-24): a well-formed JWT whose `kid` the team never issued
+  now counts as "not my token", so the gate answers 401. 1.0.0 treated it as a
+  key-endpoint outage, and the gate answered 503 "Auth provider unreachable". It
+  never let anyone in either way. Found by sending a forged token to the live
+  deployment. Upstream Hermes made the same fix in its bundled providers
+  (hermes-agent #136773).
+- **1.0.0** (2026-11-05): first version.
 
 ## License
 
