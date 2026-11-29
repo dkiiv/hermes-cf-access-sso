@@ -230,7 +230,7 @@ With an existing Hermes install:
 PYTHONPATH=~/.hermes/hermes-agent ~/.hermes/hermes-agent/venv/bin/python tests/test_cf_access_sso.py
 ```
 
-The file runs without pytest and prints `34 passed, 0 failed`. With pytest
+The file runs without pytest and prints `35 passed, 0 failed`. With pytest
 available:
 
 ```bash
@@ -257,6 +257,9 @@ hermes-agent/.venv/bin/python -m pytest tests -q
 
 ## Changes
 
+- **1.0.2** (2026-11-29): the default log path comes from Hermes's
+  `get_hermes_home()`, so it follows the active profile instead of reading
+  `HERMES_HOME` directly.
 - **1.0.1** (2026-11-24): a well-formed JWT whose `kid` the team never issued
   now counts as "not my token", so the gate answers 401. 1.0.0 treated it as a
   key-endpoint outage, and the gate answered 503 "Auth provider unreachable". It

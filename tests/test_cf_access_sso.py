@@ -429,6 +429,24 @@ def test_settings_read_from_the_plugin_entry():
         hermes_config.load_config_readonly = original
 
 
+def test_log_file_follows_the_active_hermes_home():
+    """The default log path comes from hermes_constants.get_hermes_home(), which is
+    profile-aware, not from a raw HERMES_HOME read."""
+    import hermes_constants
+
+    home = Path(tempfile.mkdtemp(prefix="cf-sso-home-"))
+    original = hermes_constants.get_hermes_home
+    try:
+        hermes_constants.get_hermes_home = lambda: home
+        _reset()
+        assert core.log_file() == home / "logs" / "cf-access-sso.log"
+        core.configure({"log_file": str(home / "custom.log")})
+        assert core.log_file() == home / "custom.log", "an explicit log_file still wins"
+    finally:
+        hermes_constants.get_hermes_home = original
+        _reset()
+
+
 def test_missing_settings_resolve_to_observe():
     """No config at all must never enforce: the plugin starts inert-but-logging."""
     import hermes_cli.config as hermes_config

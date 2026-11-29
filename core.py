@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from collections.abc import Mapping
@@ -109,7 +108,15 @@ _SEEN: dict[str, Any] = {"last_event": None, "verified": 0, "rejected": 0, "inje
 
 
 def hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    """The active Hermes home, profile-aware.
+
+    ``hermes_constants.get_hermes_home()`` honours a bound profile directory
+    before ``HERMES_HOME``, so the log lands in the profile that is actually
+    serving the dashboard. A plain ``os.environ`` read would miss that.
+    """
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home())
 
 
 def log_file() -> Path:
