@@ -1,4 +1,4 @@
-"""cf-access-sso verification + bridge tests.
+"""cf-access-sso verification + request-auth tests.
 
 Run from the repo root, with Hermes importable (see README):
   python -m pytest tests -q
@@ -13,6 +13,7 @@ every branch (good token, wrong issuer, wrong audience, foreign signature,
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 import time
@@ -198,166 +199,128 @@ def test_enforce_downgrades_without_team():
     assert resolved["mode"] == "observe"
 
 
-# --------------------------------------------------------------------- the bridge
+# --------------------------------------------------------------------- request auth
 
 
-def _scope(path="/", headers=None, scope_type="http"):
-    return {"type": scope_type, "path": path, "method": "GET",
-            "headers": [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]}
+def _request(headers=None, path="/api/sessions"):
+    """A real Starlette Request, the type the gate hands verify_request_auth."""
+    from starlette.requests import Request
+
+    raw = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
+    return Request({"type": "http", "method": "GET", "path": path, "raw_path": path.encode(),
+                    "query_string": b"", "headers": raw, "client": ("127.0.0.1", 50000),
+                    "server": ("127.0.0.1", 9119), "scheme": "http", "root_path": ""})
 
 
-def _cookie(scope) -> str:
-    for key, value in scope["headers"]:
-        if key == b"cookie":
-            return value.decode()
-    return ""
+def _ask(headers=None):
+    return core.build_provider().verify_request_auth(request=_request(headers))
 
 
-def test_observe_never_injects():
+def test_enforce_returns_a_request_scoped_session():
+    _setup("enforce")
+    token = _token()
+    session = _ask({"Cf-Access-Jwt-Assertion": token})
+    claims = jwt.decode(token, PUB_A, algorithms=["RS256"], audience=[AUD], issuer=ISS)
+    assert session.provider == "cfaccess"
+    assert session.email == EMAIL and session.user_id == "user-sub-123"
+    assert session.expires_at == claims["exp"], "expires_at is the assertion's exp"
+    assert session.issuer == ISS
+
+
+def test_session_carries_no_tokens():
+    """Request-scoped: nothing for the gate to put in a cookie, nothing to refresh."""
+    _setup("enforce")
+    session = _ask({"Cf-Access-Jwt-Assertion": _token()})
+    assert session.access_token == "" and session.refresh_token == ""
+
+
+def test_header_name_is_case_insensitive():
+    _setup("enforce")
+    assert _ask({"CF-ACCESS-JWT-ASSERTION": _token()}) is not None
+
+
+def test_observe_admits_nobody():
     _setup("observe")
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": _token()})
-    assert core.bridge_scope(scope) == "verified_not_injected"
-    assert _cookie(scope) == ""
+    assert _ask({"Cf-Access-Jwt-Assertion": _token()}) is None
+    assert core.status()["seen"]["verified"] >= 1
 
 
-def test_enforce_injects_session_cookie():
+def test_no_assertion_returns_none():
     _setup("enforce")
-    token = _token()
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": token})
-    assert core.bridge_scope(scope) == "injected"
-    cookie = _cookie(scope)
-    assert f"hermes_session_at={token}" in cookie
-    assert "hermes_session_provider=cfaccess" in cookie
+    assert _ask() is None
+    assert _ask({"Cookie": "hermes_session_at=whatever"}) is None
 
 
-def test_injection_preserves_existing_cookies():
+def test_forged_assertion_returns_none():
     _setup("enforce")
-    token = _token()
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": token,
-                            "Cookie": "CF_Authorization=abc; theme=mono"})
-    core.bridge_scope(scope)
-    cookie = _cookie(scope)
-    assert cookie.startswith("CF_Authorization=abc; theme=mono; ")
-    assert "hermes_session_at=" in cookie
-
-
-def test_a_real_session_cookie_is_not_clobbered():
-    _setup("enforce")
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": _token(),
-                            "Cookie": "__Host-hermes_session_at=existing"})
-    assert core.bridge_scope(scope) == "already_authenticated"
-    assert _cookie(scope) == "__Host-hermes_session_at=existing"
-
-
-def test_forged_assertion_injects_nothing():
-    _setup("enforce")
-    forged = jwt.encode({"iss": ISS, "aud": [AUD], "sub": "x", "email": EMAIL,
+    forged = jwt.encode({"iss": ISS, "aud": [AUD], "sub": "x", "email": EMAIL, "type": "app",
                          "iat": int(time.time()), "exp": int(time.time()) + 60},
                         _key_b, algorithm="RS256")
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": forged})
-    assert core.bridge_scope(scope) == "rejected"
-    assert _cookie(scope) == ""
+    assert _ask({"Cf-Access-Jwt-Assertion": forged}) is None
 
 
-def test_no_assertion_is_passed_through():
-    _setup("enforce")
-    scope = _scope()
-    assert core.bridge_scope(scope) == "no_assertion"
-    assert _cookie(scope) == ""
-
-
-def test_mode_off_is_inert():
+def test_mode_off_returns_none():
     _setup("enforce")
     core.configure({"mode": "off"})
-    scope = _scope(headers={"Cf-Access-Jwt-Assertion": _token()})
-    assert core.bridge_scope(scope) == "off"
-    assert _cookie(scope) == ""
+    assert _ask({"Cf-Access-Jwt-Assertion": _token()}) is None
 
 
-def test_websocket_scopes_are_bridged_too():
+def test_request_is_not_modified():
+    """No cookie injection any more: the provider only reads the request."""
     _setup("enforce")
-    scope = _scope(path="/api/pty", scope_type="websocket",
-                   headers={"Cf-Access-Jwt-Assertion": _token()})
-    assert core.bridge_scope(scope) == "injected"
+    request = _request({"Cf-Access-Jwt-Assertion": _token(), "Cookie": "theme=mono"})
+    before = list(request.scope["headers"])
+    assert core.build_provider().verify_request_auth(request=request) is not None
+    assert request.scope["headers"] == before
 
 
-def test_middleware_never_raises_into_the_request():
-    """A bridge bug must degrade to 'no SSO', never to a broken dashboard."""
-    core.configure({"mode": "enforce", "team_domain": TEAM, "audience": [AUD],
-                    "allowed_emails": [EMAIL]})
-
-    async def run():
-        sent = {}
-
-        async def app(scope, receive, send):  # noqa: ARG001
-            sent["ok"] = True
-
-        async def receive():  # noqa: ARG001
-            return {"type": "http.request"}
-
-        async def send(message):  # noqa: ARG001
-            pass
-
-        broken = {"type": "http", "path": "/", "headers": None}  # not a list -> raises inside
-        core._jwks_client = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-        await core.CfAccessBridgeMiddleware(app)(broken, receive, send)
-        return sent.get("ok") is True
-
-    import asyncio
-
-    assert asyncio.run(run())
+def test_accept_is_logged_once_per_assertion():
+    _setup("enforce")
+    core._ACCEPT_LOGGED.clear()
+    LOG_FILE.unlink(missing_ok=True)
+    token = _token()
+    for _ in range(5):
+        assert _ask({"Cf-Access-Jwt-Assertion": token}) is not None
+    lines = [line for line in LOG_FILE.read_text().splitlines() if '"accept"' in line]
+    assert len(lines) == 1
+    assert token not in LOG_FILE.read_text(), "the assertion is a credential: not logged by default"
 
 
 def test_org_token_rejected():
     assert _rejects(_token(type="org"))
 
 
-def test_login_button_redirects_home_in_enforce():
-    _setup("enforce")
-    start = core.build_provider().start_login(redirect_uri="https://x/auth/callback")
-    assert start.redirect_url == "/" and start.cookie_payload == {}
-
-
-def test_login_button_explains_itself_in_observe():
+def test_provider_is_not_a_login_option():
+    """Access already ran the IdP login. The provider is never on the login page,
+    never asked about cookies, and refuses to start a Hermes-side login."""
     from hermes_cli.dashboard_auth import ProviderError
 
-    _setup("observe")
+    _setup()
+    provider = core.build_provider()
+    assert provider.supports_request_auth is True
+    assert provider.supports_session is False and provider.interactive_login is False
+    assert provider.supports_password is False, "a password provider would suppress the gate's auto-SSO"
+    assert provider.verify_session(access_token=_token()) is None
     try:
-        core.build_provider().start_login(redirect_uri="https://x/auth/callback")
-    except ProviderError as exc:
-        assert "not enabled yet" in str(exc)
+        provider.start_login(redirect_uri="https://x/auth/callback")
+    except ProviderError:
         return
-    raise AssertionError("observe mode let the login button through")
+    raise AssertionError("start_login must refuse")
 
 
 def test_provider_protocol_compliance():
     from hermes_cli.dashboard_auth import assert_protocol_compliance
 
     _setup()
-    provider = core.build_provider()
-    assert_protocol_compliance(type(provider))
-    assert provider.supports_password is False, "a password provider would suppress the gate's auto-SSO"
+    assert_protocol_compliance(type(core.build_provider()))
 
 
-def test_verify_session_returns_none_not_an_error_for_junk():
-    """The gate must be able to fall through to the next provider."""
+def test_verify_request_auth_contract_for_junk():
+    """None (never an exception) for anything that is not a valid assertion, so
+    the gate falls through to the password login."""
     _setup()
-    provider = core.build_provider()
-    assert provider.verify_session(access_token="not-a-jwt") is None
-    assert provider.verify_session(access_token=_token()) is not None
-    assert provider.verify_session(access_token=_token(email="nope@example.com")) is None
-
-
-def test_session_carries_the_assertion_and_no_refresh_token():
-    _setup()
-    provider = core.build_provider()
-    token = _token()
-    session = provider.verify_session(access_token=token)
-    assert session.provider == "cfaccess"
-    assert session.access_token == token
-    assert session.refresh_token == "", "no rotation: the assertion expires with the Access session"
-    assert session.email == EMAIL
-
+    for junk in ("not-a-jwt", "a.b.c", "", " ", _token(email="nope@example.com"), _token(aud=["x"])):
+        assert _ask({"Cf-Access-Jwt-Assertion": junk}) is None, junk
 
 
 # --------------------------------------------------------------------- key lookup failures
@@ -386,7 +349,7 @@ def test_unknown_kid_is_foreign_not_an_outage():
     "provider unreachable" (503). PyJWT raises a bare PyJWKClientError for it."""
     err = _lookup_error(jwt.PyJWKClientError('Unable to find a signing key that matches: "forged"'))
     assert err.transport is False
-    assert core.build_provider().verify_session(access_token=_token()) is None
+    assert _ask({"Cf-Access-Jwt-Assertion": _token()}) is None
 
 
 def test_unreachable_key_endpoint_is_an_outage():
@@ -395,10 +358,15 @@ def test_unreachable_key_endpoint_is_an_outage():
     err = _lookup_error(jwt.PyJWKClientConnectionError("Fail to fetch data from the url"))
     assert err.transport is True
     try:
-        core.build_provider().verify_session(access_token=_token())
+        _ask({"Cf-Access-Jwt-Assertion": _token()})
     except ProviderError:
-        return
-    raise AssertionError("a JWKS outage must surface as ProviderError, not 'logged out'")
+        pass
+    else:
+        raise AssertionError("a JWKS outage must surface as ProviderError (503), not 'not logged in'")
+    # Observe mode admits nobody either way, so an outage there is just logged.
+    core.configure({"mode": "observe"})
+    assert _ask({"Cf-Access-Jwt-Assertion": _token()}) is None
+    assert _ask() is None, "no header never touches the key endpoint"
 
 
 def test_not_a_jwt_and_empty_key_set_are_foreign():
@@ -458,6 +426,58 @@ def test_missing_settings_resolve_to_observe():
         assert core.apply_settings()["mode"] == "observe"
     finally:
         hermes_config.load_config_readonly = original
+
+
+# --------------------------------------------------------------------- public surfaces only
+
+
+_FORBIDDEN = ("hermes_cli.web_server", "add_middleware", "_plugin_settings_entry", "plugins.dashboard_auth")
+
+
+def test_no_core_internals_in_the_plugin():
+    """The port's point: no middleware, no web_server import, no private helpers."""
+    import ast
+
+    for path in sorted([*PLUGIN_DIR.glob("*.py"), *(PLUGIN_DIR / "dashboard").glob("*.py")]):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
+            elif isinstance(node, ast.Attribute):
+                names = [node.attr]
+            for name in names:
+                assert not any(bad in name for bad in _FORBIDDEN), f"{path.name}:{node.lineno} uses {name}"
+
+
+def test_hermes_plugins_validate_is_clean():
+    """`hermes plugins validate` passes with no private-core-import warning.
+    Skipped where no `hermes` executable sits next to this Python."""
+    import shutil
+    import subprocess
+
+    exe = Path(sys.executable).with_name("hermes")
+    if not exe.exists():
+        found = shutil.which("hermes")
+        if not found:
+            print("    (skipped: no hermes executable)")
+            return
+        exe = Path(found)
+    home = Path(tempfile.mkdtemp(prefix="cf-sso-validate-"))
+    # Validate exactly what installs: the plugin files, not tests or a checkout beside them.
+    plugin = home / "cf-access-sso"
+    plugin.mkdir()
+    for name in ("__init__.py", "core.py", "plugin.yaml", "README.md", "LICENSE"):
+        shutil.copy(PLUGIN_DIR / name, plugin / name)
+    shutil.copytree(PLUGIN_DIR / "dashboard", plugin / "dashboard",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    out = subprocess.run([str(exe), "plugins", "validate", str(plugin)], capture_output=True,
+                         text=True, timeout=300, env={**os.environ, "HERMES_HOME": str(home)})
+    text = out.stdout + out.stderr
+    assert out.returncode == 0 and "Validation passed" in text, text[-2000:]
+    assert "private core imports" not in text, text[-2000:]
 
 if __name__ == "__main__":
     passed = failed = 0

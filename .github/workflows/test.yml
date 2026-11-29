@@ -13,16 +13,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check out Hermes Agent v0.22.5
-        run: git clone --depth 1 --branch v0.22.5 https://github.com/NousResearch/hermes-agent hermes-agent
+      # The request-auth seam is in hermes-agent PR #93180, not in a release yet.
+      # Pin its tested tip; switch to the release tag once it ships.
+      - name: Check out Hermes Agent PR #93180 at ec50e769a7
+        run: |
+          git init -q "$RUNNER_TEMP/hermes-agent"
+          git -C "$RUNNER_TEMP/hermes-agent" fetch -q --depth 1 https://github.com/tubaman/hermes-agent ec50e769a7d3d5f00578ae5360589eec2d945da0
+          git -C "$RUNNER_TEMP/hermes-agent" checkout -q FETCH_HEAD
 
       - uses: astral-sh/setup-uv@v6
 
       - name: Install Hermes (locked) and pytest
         run: |
-          cd hermes-agent
+          cd "$RUNNER_TEMP/hermes-agent"
           uv sync --frozen -p 3.14
           uv pip install -p .venv/bin/python pytest
 
       - name: Run tests
-        run: hermes-agent/.venv/bin/python -m pytest tests -q -p no:cacheprovider
+        run: '"$RUNNER_TEMP/hermes-agent/.venv/bin/python" -m pytest tests -q -p no:cacheprovider'

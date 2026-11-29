@@ -1,9 +1,9 @@
 {
   "name": "cf-access-sso",
   "label": "Cloudflare Access SSO",
-  "description": "Passwordless dashboard login from the Cloudflare Access identity (no UI; backend auth provider + request bridge)",
+  "description": "Passwordless dashboard login from the Cloudflare Access identity (no UI; request-auth provider plus a diagnostic status route)",
   "icon": "Shield",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "entry": "dist/index.js",
   "api": "api.py"
 }

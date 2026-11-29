@@ -1,9 +1,9 @@
 """cf-access-sso plugin: Cloudflare Access as the Hermes dashboard identity.
 
-Registration half: the plugin manager calls ``register(ctx)`` in every Hermes
-process (gateway and dashboard alike) and hands the provider to the auth gate.
-The middleware half lives in ``dashboard/api.py``, which only the web server
-imports. Both load the same ``core.py`` by path, so there is one implementation.
+The plugin manager calls ``register(ctx)`` in every Hermes process and hands the
+provider to the dashboard auth gate. The gate then asks the provider about each
+request through ``verify_request_auth`` (the request-auth seam). There is no
+middleware and nothing to install in the web server.
 
 See ``core.py`` for the design and the fail-closed defaults.
 """
@@ -41,4 +41,7 @@ def register(ctx) -> None:
     if resolved.get("mode") == "off":
         log.info("cf-access-sso: mode=off, no provider registered")
         return
+    if not core.has_request_auth_seam():
+        log.warning("cf-access-sso: this Hermes has no request-auth seam (supports_request_auth), "
+                    "so the gate will not consult the provider; the dashboard keeps its other logins")
     ctx.register_dashboard_auth_provider(core.build_provider())

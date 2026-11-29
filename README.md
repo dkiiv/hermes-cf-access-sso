@@ -2,10 +2,18 @@
 
 A Hermes Agent plugin that lets Cloudflare Access log you in to the Hermes web
 dashboard. If Access already let you in, you don't get a second password
-prompt. The signed Access token (the `Cf-Access-Jwt-Assertion` header) becomes
-your dashboard session.
+prompt. The signed Access token (the `Cf-Access-Jwt-Assertion` header) is
+checked on every request and stands in for a login.
 
-Plugin name: `cf-access-sso`. Provider name on the login page: `cfaccess`.
+Plugin name: `cf-access-sso`. Provider name: `cfaccess`.
+
+> **This branch (`request-auth-seam`, version 1.1.0) needs the dashboard's
+> request-auth seam from [hermes-agent PR #93180](https://github.com/NousResearch/hermes-agent/pull/93180),
+> which is not in a release yet.** It was tested against that PR's tip,
+> `ec50e769a7`. On a Hermes without the seam, the plugin loads, logs a warning
+> and does nothing, and the password login keeps working. For released Hermes
+> versions, use `main` (1.0.x), which bridges the assertion with its own
+> middleware.
 
 ## Why it exists
 
@@ -16,30 +24,47 @@ public `Host` header unless you declare it in `dashboard.public_url`, and
 declaring it turns the login back on.
 
 So the dashboard needs a credential, and Cloudflare Access has already checked
-one. This plugin is an auth provider that trusts Access, after verifying the token Access sends.
+one. This plugin is an auth provider that trusts Access, after verifying the
+token Access sends.
 
 ## How it works
 
-Two pieces. Neither one ever blocks a request.
+One piece: `CfAccessProvider` in `core.py`, a `DashboardAuthProvider` with
+`supports_request_auth = True`.
 
-1. **Bridge** (`CfAccessBridgeMiddleware` in `core.py`). An ASGI middleware that
-   sits in front of the dashboard's auth gate. If a request carries an Access
-   assertion and the assertion verifies, the bridge adds it to the request's
-   `Cookie` header as `hermes_session_at`, the cookie the gate already reads. A
-   request without a valid assertion passes through unchanged.
-2. **Provider** (`CfAccessProvider` in `core.py`). A `DashboardAuthProvider` the
-   gate calls to check the session cookie. It verifies the token again on its
-   own. The bridge only offers a token; it can't create a session by itself.
+The dashboard's auth gate calls the provider's `verify_request_auth(request)`
+for a protected request that has no valid session cookie. The provider reads
+`Cf-Access-Jwt-Assertion` and verifies it (see the threat model). If the token
+passes, the provider returns a session for that one request. If anything else
+arrives, it returns nothing, and the gate carries on to its normal login.
 
-The session has no state. The assertion is the session token, so the session
-ends when the Access session ends. The plugin stores no secret and issues no
-refresh token.
+There is no middleware, no cookie rewriting, and no import of Hermes internals.
+The gate runs `verify_request_auth` in a worker thread, so the RSA check and
+the occasional key fetch never block the event loop.
+
+## Session lifetime
+
+The decision: **verify the assertion on every request, and keep no session of
+our own.**
+
+- The gate calls `verify_request_auth` on every request that has no session
+  cookie. The returned session lives on `request.state` for that request only.
+- No cookie is set. The gate sets none for request-auth sessions. Checked live:
+  no `Set-Cookie` on any request-auth response.
+- `expires_at` is the assertion's `exp`. `access_token` and `refresh_token` are
+  empty, because nothing downstream needs them and there is nothing to refresh.
+- The only cache is Cloudflare's public keys, for 5 minutes.
+- So an Access logout, an expired Access session, or a change to the Access
+  policy takes effect on the next request. (`allowed_emails` is read when the
+  dashboard starts, so changing it needs a restart.)
+
+Caching the verified assertion was the alternative. It would save about 0.4 ms
+per request (measured, see below), and it would let a revoked Access session
+live on in Hermes until the cache expired. Not worth it.
 
 ## Threat model
 
 ### What a token has to pass
-
-Every check runs in the bridge and again in the provider:
 
 - **Signature.** RS256 only, checked against the team's public keys at
   `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`. The key is chosen
@@ -56,17 +81,22 @@ Every check runs in the bridge and again in the provider:
   `allow_any_email: true` turns the list off, for setups where the Access
   policy is the only boundary you want.
 
+Trust comes from the signature, not from where the request came from.
+cloudflared usually runs on the same host as the dashboard, so the socket peer
+is loopback for every request, and an allowlist of proxy addresses would add
+nothing.
+
 ### A request that didn't come through Access
 
 If a request reaches the dashboard some other way (the LAN, a port forward, a
-misrouted tunnel), it has no `Cf-Access-Jwt-Assertion` header. The bridge does
-nothing and the normal gate runs: browsers go to `/login`, API calls get 401.
+misrouted tunnel), it has no `Cf-Access-Jwt-Assertion` header. The provider
+returns nothing and the normal gate runs: browsers go to `/login`, API calls
+get 401.
 
 If someone adds the header themselves, the token fails the signature check.
-The bridge logs a `reject` line, adds nothing, and the gate runs as usual. A
-token also fails if it was signed for a different Access application, has
-expired, or names an email that isn't allowed. A junk value in the session
-cookie fails the provider's check the same way.
+The provider logs a `reject` line and returns nothing, and the gate runs as
+usual. A token also fails if it was signed for a different Access application,
+has expired, or names an email that isn't allowed.
 
 ### The password fallback
 
@@ -77,8 +107,10 @@ provider stays registered, so:
   Access in the path, you log in with the dashboard password as before.
 - If Access, the tunnel or this plugin breaks, the password still works.
 
-If a browser already holds a real Hermes session (for example from a password
-login), the bridge leaves it alone.
+A browser that holds a valid password session is served by that session; the
+gate doesn't ask the plugin. If the browser's session cookies are dead (expired,
+or signed with an old secret) and the request comes through Access, the gate
+asks the plugin, lets the request in, and clears the dead cookies.
 
 ### What it doesn't protect against
 
@@ -88,6 +120,9 @@ login), the bridge leaves it alone.
 - **An exposed origin.** Access should be the only way in from the internet.
   If the dashboard port is reachable from the internet directly, the password
   form is exposed to the internet too, as it would be without this plugin.
+- **Sign out.** The dashboard's Sign out button doesn't end the Access session,
+  so the next page load is let straight back in. To really sign out, use your
+  Access logout URL, `https://<team>.cloudflareaccess.com/cdn-cgi/access/logout`.
 - **Debug capture.** `capture_raw_header: true` writes full assertions to the
   plugin log. Those are live credentials until they expire. Leave it off unless
   you are debugging, and turn it off afterwards.
@@ -99,41 +134,36 @@ login), the bridge leaves it alone.
   `allowed_emails` (or an explicit `allow_any_email: true`). It drops back to
   `observe` and logs why.
 - An empty `allowed_emails` admits nobody, even in `observe` mode.
-- If the bridge hits an error, the request passes through untouched. A plugin
-  bug means no SSO, not a broken dashboard.
 - If Cloudflare's key endpoint can't be reached, the provider raises a provider
-  error instead of reporting "not logged in". A token that isn't a JWT at all
-  just counts as "not mine".
+  error and the gate answers 503 instead of a misleading "not logged in". A
+  token that isn't a JWT, or whose `kid` the team never issued, just counts as
+  "not mine" (401).
 
 ## What it touches
 
 - **Network:** fetches `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`
   (Cloudflare's public keys for your team) at most once per key every 5
   minutes.
-- **Files:** appends JSON lines to `<HERMES_HOME>/logs/cf-access-sso.log`
-  (`inject`, `reject` with a reason, `observe`). Tokens are not written unless
-  `capture_raw_header` is on.
+- **Files:** appends JSON lines to `<HERMES_HOME>/logs/cf-access-sso.log`:
+  `accept` once per assertion (not once per request), `reject` with a reason,
+  `outage`, and `observe`. Tokens are not written unless `capture_raw_header`
+  is on. Hermes itself writes a `request_auth_success` line per request to
+  `logs/dashboard-auth.log`.
 - **Config:** reads its own `plugins.entries.cf-access-sso.settings` from
   `config.yaml`.
-- **Hermes internals:** `dashboard/api.py` imports `hermes_cli.web_server` to
-  add the bridge middleware to the dashboard app while it starts. Hermes has
-  no public plugin hook for dashboard request middleware yet, so a Hermes
-  update could break this. If it does, the password login keeps working.
+- **Hermes surfaces:** `ctx.register_dashboard_auth_provider` and the
+  request-auth seam. `dashboard/api.py` only serves a status route.
 - No shell commands, no background processes, no stored credentials.
 
 ## Install
 
-Requirements: Hermes Agent with the web dashboard, and a Cloudflare Access
-self-hosted application in front of the dashboard's hostname (usually through a
-Cloudflare Tunnel). PyJWT and cryptography are already Hermes dependencies.
+Requirements: Hermes Agent with the request-auth seam (see the note at the top)
+and the web dashboard, and a Cloudflare Access self-hosted application in front
+of the dashboard's hostname (usually through a Cloudflare Tunnel). PyJWT and
+cryptography are already Hermes dependencies.
 
-```bash
-hermes plugins install dkiiv/hermes-cf-access-sso --no-enable
-```
-
-Or copy the repo into `~/.hermes/plugins/cf-access-sso/`.
-
-Then configure it (next section), enable it, and restart the dashboard:
+Copy the repo into `~/.hermes/plugins/cf-access-sso/`, configure it (next
+section), enable it, and restart the dashboard:
 
 ```bash
 hermes plugins enable cf-access-sso
@@ -158,10 +188,10 @@ plugins:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `mode` | `observe` | `off`: inert. `observe`: verify and log, log no one in. `enforce`: verified assertions become sessions. |
+| `mode` | `observe` | `off`: not registered. `observe`: verify and log, log no one in. `enforce`: verified assertions are let in. |
 | `team_domain` | none | Your Access team domain. A bare team name is expanded to `<name>.cloudflareaccess.com`. |
 | `audience` | none | Accepted `aud` values. Required for `enforce`. |
-| `allowed_emails` | none | Who may hold a session. Required for `enforce` unless `allow_any_email` is set. |
+| `allowed_emails` | none | Who may get in. Required for `enforce` unless `allow_any_email` is set. |
 | `allow_any_email` | `false` | Admit any identity the Access policy admits. |
 | `capture_raw_header` | `false` | Write full assertions to the log. Debug only. |
 | `log_file` | `<HERMES_HOME>/logs/cf-access-sso.log` | Where the JSON lines go. |
@@ -176,87 +206,109 @@ To admit another person, add them to the Access policy **and** to
 ## Check it
 
 ```bash
-curl -s localhost:9119/api/auth/providers     # lists basic and cfaccess
-tail ~/.hermes/logs/cf-access-sso.log         # inject / reject (+reason) / observe
+tail ~/.hermes/logs/cf-access-sso.log                       # accept / reject (+reason) / outage / observe
+grep request_auth_success ~/.hermes/logs/dashboard-auth.log | tail -3
 ```
 
-Once you are logged in, `/api/plugins/cf-access-sso/status` shows the resolved
-config and counters for verified, rejected and injected requests. It sits
-behind the gate like any other API route.
+`cfaccess` doesn't appear in `/api/auth/providers`, because that lists the
+login page's choices and there is nothing to click. Once you are in,
+`/api/plugins/cf-access-sso/status` shows the resolved config and the counters
+(verified, rejected, accepted, outages).
 
 ## Tested on
 
-- Hermes Agent v0.22.5+1578.gbe32e21 (a build from 2026-10-25), Python 3.11,
-  PyJWT 2.13.0, cryptography 50.0.0. This is the setup the live checks below
-  ran on.
-- The unit tests also pass against the `v0.22.5` release tag (Python 3.14.4,
-  PyJWT 2.15.1, cryptography 50.0.1). CI runs that setup.
+hermes-agent PR #93180 at `ec50e769a7` (2026-11-28), Python 3.14, uvicorn
+0.54.0, run from source with the web UI built, behind a real Cloudflare Access
+application with Google sign-in. Checked on 2026-11-29.
 
-Checked against a live dashboard behind Cloudflare Access with a real Access
-assertion on 2026-11-05:
+Through Access in a real browser:
 
-| Request | Result |
+| Case | Result |
 |---|---|
-| `/` with a real assertion | 200 |
-| `/api/auth/me` with a real assertion | `provider: cfaccess`, the allowlisted email |
-| `/auth/login?provider=cfaccess` (the login button) | 302 to `/` |
-| `/` with no assertion | 302 to `/login` |
-| `/api/sessions` with no token, a junk token, or a cookie-only junk token | 401 |
-| a real token with the wrong `aud`, an email not on the list, or a changed payload | rejected |
-| the public URL without signing in to Access | 302 to the Access login |
-| the password login | still works (a wrong password gets 401) |
+| Open the dashboard through Access | loads, no password prompt; 40 `request_auth_success` audit lines in about a minute |
+| Chat tab (`/api/pty` websocket) | the websocket ticket is minted from the request-auth session, with no session cookie (6 tickets, `pty accepted ... cred=ticket`) |
+| Sign out, then open the dashboard again | Sign out lands on the password page; the next page load is let straight back in (see "Sign out" above) |
 
-Checked again on 2026-11-24 after deploying 1.0.1:
+Replaying a real Access assertion captured from that login, against the same
+build:
 
-| Request | Result |
+| Case | Result |
 |---|---|
-| `/api/sessions` with a forged assertion header (valid JWT, unknown signing key) | 401, `reject` logged |
-| `/api/sessions` with that token in the session cookie | 401 (1.0.0 answered 503, see Changes) |
-| `/` with no assertion | 302 to `/login` |
-| the public URL without signing in to Access | 302 to the Access login |
+| Valid assertion: `/api/auth/me`, `/`, `/api/config` | 200, `provider: cfaccess`, `expires_at` equals the assertion's `exp`, no `Set-Cookie` |
+| Valid assertion: `POST /api/auth/ws-ticket` with no cookie | 200, ticket issued |
+| Dead password cookies (tampered) plus the assertion | 200, and the dead cookies are cleared |
+| Stale password cookie (basic secret rotated) plus the assertion | 200 on `/` and `/api/config`, cookies cleared |
+| Stale password cookie, no assertion | 302 to `/login` |
+| Valid password cookie plus the assertion | served by the password session (`provider: basic`) |
+| Audience pinned to another app | 401 / 302 to `/login`, `reject: InvalidAudienceError` |
+| Real email not on the allowlist | 401 / 302 to `/login`, `reject: ... not in allowed_emails` |
+| Real assertion with the clock moved 2 minutes past `exp` (in process) | rejected, `ExpiredSignatureError` |
 
-`hermes plugins validate` passes. It warns about the `hermes_cli.web_server`
-import described above.
+Synthetic tokens against the same build:
+
+| Case | Result |
+|---|---|
+| Forged signature with the team's real `kid` | 401 / 302 to `/login`, `reject: InvalidSignatureError` |
+| `alg=none` with the real `kid` | 401, `reject: InvalidAlgorithmError` |
+| Unknown `kid` | 401 (not 503) |
+| Not a JWT | 401 |
+| No header | 302 to `/login`; the password login works; a wrong password gets 401 |
+| Key endpoint unreachable, cold cache | 503 `Auth provider 'cfaccess' unreachable`; with no header, still 401 |
+
+Cost of verifying on every request, measured in process with the real
+assertion and the real key set:
+
+| | p50 | p95 | p99 |
+|---|---|---|---|
+| `verify_request_auth`, key cache warm, 500 calls | 0.40 ms | 0.44 ms | 0.48 ms |
+| first call (fetches the keys) | 190 to 280 ms, once per 5 minutes | | |
+
+Over HTTP, `GET /api/auth/me` 300 times each: request auth p50 3.90 ms and
+p95 5.07 ms, a password session cookie p50 4.01 ms and p95 5.26 ms. The
+difference is within the noise.
+
+`hermes plugins validate` passes with no warnings on `ec50e769a7` and on
+v0.22.5.
 
 ## Run the tests
 
 The tests make their own RSA keys and stub Cloudflare's key endpoint, so they
 run offline. They import Hermes, so run them with a Python that has Hermes
-installed.
-
-With an existing Hermes install:
+installed. They also pass on v0.22.5, which has no seam: they call the
+provider directly.
 
 ```bash
-PYTHONPATH=~/.hermes/hermes-agent ~/.hermes/hermes-agent/venv/bin/python tests/test_cf_access_sso.py
+python -m pytest tests -q              # or: python tests/test_cf_access_sso.py  (35 passed, 0 failed)
 ```
 
-The file runs without pytest and prints `35 passed, 0 failed`. With pytest
-available:
+In a clean environment (this is what CI does on this branch). Hermes pins its
+dependencies in `uv.lock`, so install it with `uv sync`, not `pip install`:
 
 ```bash
-python -m pytest tests -q
-```
-
-In a clean environment (this is what CI does). Hermes pins its dependencies
-in `uv.lock`, so install it with `uv sync`, not `pip install`:
-
-```bash
-git clone --depth 1 --branch v0.22.5 https://github.com/NousResearch/hermes-agent
-(cd hermes-agent && uv sync --frozen -p 3.14 && uv pip install -p .venv/bin/python pytest)
+git init hermes-agent && cd hermes-agent
+git fetch --depth 1 https://github.com/tubaman/hermes-agent ec50e769a7d3d5f00578ae5360589eec2d945da0
+git checkout FETCH_HEAD && uv sync --frozen -p 3.14 && uv pip install -p .venv/bin/python pytest && cd ..
 hermes-agent/.venv/bin/python -m pytest tests -q
 ```
 
 ## Limits
 
-- It depends on dashboard internals: the `hermes_session_at` cookie name, and
-  the dashboard importing plugin APIs early enough to add middleware. After a
-  `hermes update`, run the tests. If login breaks, use the password and check
-  the log.
+- Needs the request-auth seam (PR #93180). Without it the plugin is inert.
 - One Access application per dashboard. Several `aud` values are accepted, but
   they all have to belong to one team.
+- While Cloudflare's key endpoint is unreachable and the cache is cold, a
+  request that carries an assertion gets 503 rather than the password page.
+  Through Access every request carries one, so use the LAN and the password in
+  that case.
 
 ## Changes
 
+- **1.1.0** (request-auth-seam branch, unreleased): ported to the dashboard's
+  request-auth seam (`supports_request_auth` / `verify_request_auth`). Removed
+  the ASGI middleware, the cookie injection and the `hermes_cli.web_server`
+  import. The provider is no longer a cookie-session provider and is not
+  offered on the login page. `accept` is logged once per assertion instead of
+  once per request.
 - **1.0.2** (2026-11-29): the default log path comes from Hermes's
   `get_hermes_home()`, so it follows the active profile instead of reading
   `HERMES_HOME` directly.

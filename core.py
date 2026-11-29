@@ -17,35 +17,35 @@ pure friction, and it is the friction this plugin removes.
 
 How it works
 ------------
-Two pieces, both additive:
+``CfAccessProvider`` is a ``DashboardAuthProvider`` with
+``supports_request_auth = True``. The dashboard's auth gate calls its
+``verify_request_auth(request)`` for a protected request that has no valid
+session cookie. The provider reads ``Cf-Access-Jwt-Assertion`` and verifies it:
+RS256 signature against the team's keys, pinned ``iss`` and ``aud``,
+``exp``/``iat``, ``type == app``, and an email on ``allowed_emails``. A request
+that passes gets a ``Session``; anything else gets ``None`` and the gate carries
+on to its normal login (the bundled password provider stays registered). Only a
+key endpoint the provider cannot reach raises ``ProviderError`` (HTTP 503).
 
-* ``CfAccessBridgeMiddleware``: an ASGI layer installed OUTSIDE the auth gate.
-  When ``mode: enforce`` and the request carries an Access assertion that
-  verifies (signature against the team JWKS, pinned ``iss``, pinned ``aud`` when
-  configured, expiry, and an email on ``allowed_emails``), it appends that
-  assertion to the request's ``Cookie`` header as ``hermes_session_at``, the
-  cookie the gate already knows how to read. Nothing is ever blocked here: a
-  request without a valid assertion is passed through untouched, so the normal
-  gate (and the password fallback) still runs.
-* ``CfAccessProvider``: the ``DashboardAuthProvider`` that the gate then calls
-  ``verify_session()`` on. It re-verifies the same assertion independently, so
-  the middleware is never the only thing standing between the internet and the
-  dashboard, and a bug in the middleware cannot mint a session on its own.
+Session lifetime: there is none to manage. The gate verifies the assertion on
+every request, sets no cookie and never refreshes. ``expires_at`` is the
+assertion's ``exp``. Only the team's public keys are cached (5 minutes). So an
+Access logout or a policy change takes effect on the next request.
 
-The session is stateless: the assertion *is* the session token, so its lifetime
-is exactly the Access app's session duration and signing out of Access ends it.
-No secret is stored, nothing rotates, nothing to revoke.
+No middleware, no cookie rewriting, no import of ``hermes_cli.web_server``.
+That needs the request-auth seam (hermes-agent PR #93180). On a Hermes without
+it, the provider registers but the gate never asks it anything, so the
+dashboard keeps its password login and logs a warning.
 
 Fail-closed defaults
 --------------------
-``mode`` defaults to ``observe``: verify and log, inject nothing. ``audience``
+``mode`` defaults to ``observe``: verify and log, admit nobody. ``audience``
 empty means "any aud this team signed" (observe only; enforce refuses to start
 without it pinned), and ``allowed_emails`` empty means "nobody" in enforce mode
 unless ``allow_any_email: true`` is set deliberately.
 
-Files: this module holds everything; ``__init__.py`` (provider registration for
-the plugin manager) and ``dashboard/api.py`` (the web server's import, which
-installs the middleware) both load it by path.
+Files: this module holds everything. ``__init__.py`` registers the provider;
+``dashboard/api.py`` serves a gated diagnostic ``/status`` route.
 """
 
 from __future__ import annotations
@@ -56,27 +56,22 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 log = logging.getLogger("cf-access-sso")
 
 PROVIDER_NAME = "cfaccess"
 PLUGIN_NAME = "cf-access-sso"
 
-#: Cookie the gate reads (``hermes_cli/dashboard_auth/cookies.py``). The reader
-#: tries ``__Host-``/``__Secure-``/bare, so the bare name always resolves.
-AT_COOKIE = "hermes_session_at"
-PROVIDER_COOKIE = "hermes_session_provider"
-
-ASSERTION_HEADER = b"cf-access-jwt-assertion"
-COOKIE_HEADER = b"cookie"
+#: The header Cloudflare Access adds to every request it forwards to the origin.
+ASSERTION_HEADER = "cf-access-jwt-assertion"
 
 _ALGORITHMS = ["RS256"]
 _LEEWAY_SECONDS = 60.0
 _JWKS_REFRESH_SECONDS = 300
 
 _DEFAULTS: dict[str, Any] = {
-    # observe = verify + log, never inject. enforce = inject verified assertions.
+    # observe = verify + log, admit nobody. enforce = verified assertions become sessions.
     "mode": "observe",
     # Access team domain, e.g. "myteam.cloudflareaccess.com" (bare "myteam" is expanded).
     "team_domain": "",
@@ -101,7 +96,7 @@ _JWKS_CLIENT: Any = None
 _JWKS_URL: str = ""
 
 # Diagnostics for /api/plugins/cf-access-sso/status and the log.
-_SEEN: dict[str, Any] = {"last_event": None, "verified": 0, "rejected": 0, "injected": 0}
+_SEEN: dict[str, Any] = {"last_event": None, "verified": 0, "rejected": 0, "accepted": 0, "outages": 0}
 
 
 # --------------------------------------------------------------------------- config
@@ -370,7 +365,13 @@ def verify_assertion(token: str, *, require_audience: bool = True) -> dict[str, 
     return claims
 
 
-def session_from_claims(claims: dict[str, Any], token: str):
+def session_from_claims(claims: dict[str, Any]):
+    """A request-scoped Session for a verified assertion.
+
+    ``access_token`` and ``refresh_token`` stay empty: the session lives only on
+    ``request.state`` for one request, the gate sets no cookie for it, and nothing
+    downstream needs the assertion itself. ``expires_at`` is the assertion's exp.
+    """
     from hermes_cli.dashboard_auth import Session
 
     email = str(claims.get("email") or "").strip().lower()
@@ -381,10 +382,99 @@ def session_from_claims(claims: dict[str, Any], token: str):
         org_id="",
         provider=PROVIDER_NAME,
         expires_at=int(claims.get("exp") or 0),
-        access_token=token,
+        access_token="",
         refresh_token="",
         issuer=str(claims.get("iss") or ""),
     )
+
+
+# --------------------------------------------------------------------------- request auth
+
+
+def _request_header(request: Any, name: str) -> str:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    value = headers.get(name)
+    return str(value).strip() if value else ""
+
+
+def _request_path(request: Any) -> str:
+    url = getattr(request, "url", None)
+    return str(getattr(url, "path", "") or "")
+
+
+#: Assertions already logged as accepted, so a browser's every request does not
+#: append a line. Bounded; keyed by the token's last 32 chars (part of the
+#: signature, unique per assertion, useless on its own).
+_ACCEPT_LOGGED: "dict[str, int]" = {}
+_ACCEPT_LOGGED_MAX = 256
+
+
+def _log_accept_once(token: str, claims: dict[str, Any], request: Any) -> None:
+    key = token[-32:]
+    with _LOCK:
+        if key in _ACCEPT_LOGGED:
+            return
+        if len(_ACCEPT_LOGGED) >= _ACCEPT_LOGGED_MAX:
+            _ACCEPT_LOGGED.clear()
+        _ACCEPT_LOGGED[key] = int(claims.get("exp") or 0)
+    _record("accept", path=_request_path(request), email=claims.get("email"),
+            aud=_as_list(claims.get("aud")), exp=claims.get("exp"),
+            assertion=token if config()["capture_raw_header"] else None)
+
+
+def request_session(request: Any):
+    """The gate's question: does this request carry a valid Access identity?
+
+    Returns a Session (enforce mode, assertion verified), or None (no header,
+    rejected, or observe mode). Raises ``ProviderError`` only when the team's key
+    endpoint cannot be reached, because then the provider can neither confirm nor
+    deny, and the gate answers 503 instead of a misleading 401.
+    """
+    cfg = config()
+    mode = cfg["mode"]
+    if mode == "off":
+        return None
+    token = _request_header(request, ASSERTION_HEADER)
+    if not token:
+        if mode == "observe":
+            _record("observe", result="no_assertion", path=_request_path(request))
+        return None
+    try:
+        claims = verify_assertion(token, require_audience=(mode == "enforce"))
+    except VerificationError as exc:
+        with _LOCK:
+            _SEEN["outages" if exc.transport else "rejected"] += 1
+        _record("outage" if exc.transport else "reject", reason=exc.reason,
+                path=_request_path(request),
+                assertion=token if cfg["capture_raw_header"] else None,
+                unverified=_unsafe_claims(token))
+        if exc.transport and mode == "enforce":
+            from hermes_cli.dashboard_auth import ProviderError
+
+            raise ProviderError(f"Cloudflare Access keys unreachable: {exc.reason}") from exc
+        return None
+    with _LOCK:
+        _SEEN["verified"] += 1
+    if mode != "enforce":
+        _record("observe", result="verified", path=_request_path(request), email=claims.get("email"),
+                aud=_as_list(claims.get("aud")), iss=claims.get("iss"), exp=claims.get("exp"),
+                assertion=token if cfg["capture_raw_header"] else None)
+        return None
+    with _LOCK:
+        _SEEN["accepted"] += 1
+    _log_accept_once(token, claims, request)
+    return session_from_claims(claims)
+
+
+def has_request_auth_seam() -> bool:
+    """True when this Hermes's gate consults ``verify_request_auth`` (PR #93180)."""
+    try:
+        from hermes_cli.dashboard_auth import DashboardAuthProvider
+    except Exception:
+        return False
+    return hasattr(DashboardAuthProvider, "verify_request_auth")
 
 
 # --------------------------------------------------------------------------- provider
@@ -395,142 +485,42 @@ def build_provider():
         DashboardAuthProvider, InvalidCodeError, ProviderError, RefreshExpiredError)
 
     class CfAccessProvider(DashboardAuthProvider):
-        """Sessions whose access token IS the Cloudflare Access assertion.
+        """Request-scoped sessions from the Cloudflare Access assertion.
 
-        No interactive leg: Access already ran the browser through Google before
-        the request reached us. ``verify_session`` is the real check. The
-        middleware only ever *offers* a token, it never vouches for one.
+        Not a cookie-session provider (``supports_session = False``): it is never
+        offered on the login page and never asked to verify a cookie. Access
+        already ran the browser through its IdP before the request arrived, so
+        there is no Hermes-side login flow to start.
         """
 
         name = PROVIDER_NAME
         display_name = "Cloudflare Access"
-        supports_session = True
+        supports_session = False
         supports_password = False
         supports_token = False
+        supports_request_auth = True
+        interactive_login = False
+
+        def verify_request_auth(self, *, request):
+            return request_session(request)
 
         def start_login(self, *, redirect_uri: str):
-            # The "Sign in with Cloudflare Access" button. There is no IdP round
-            # trip to start: Access already authenticated this browser, and the
-            # bridge turns that into a session on the very next request. So the
-            # "login" is just a redirect back into the app.
-            from hermes_cli.dashboard_auth import LoginStart
-
-            if config()["mode"] != "enforce":
-                raise ProviderError(
-                    "Cloudflare Access sign-in is not enabled yet (cf-access-sso is in "
-                    f"{config()['mode']!r} mode). Use the username/password form for now.")
-            return LoginStart(redirect_url="/", cookie_payload={})
+            raise ProviderError("Cloudflare Access has no Hermes-side sign-in: open the dashboard "
+                                "through its Access URL.")
 
         def complete_login(self, *, code: str, state: str, code_verifier: str, redirect_uri: str):
             raise InvalidCodeError("cf-access-sso has no interactive callback")
 
         def verify_session(self, *, access_token: str):
-            try:
-                claims = verify_assertion(access_token)
-            except VerificationError as exc:
-                if exc.transport:
-                    raise ProviderError(str(exc)) from exc
-                return None
-            return session_from_claims(claims, access_token)
+            return None  # no cookie sessions in this scheme
 
         def refresh_session(self, *, refresh_token: str):
-            # No refresh token is ever issued: the assertion expires with the
-            # Access session and the next request carries a fresh one.
-            raise RefreshExpiredError("cf-access-sso sessions do not rotate")
+            raise RefreshExpiredError("cf-access-sso sessions do not refresh")
 
         def revoke_session(self, *, refresh_token: str) -> None:
             return None
 
     return CfAccessProvider()
-
-
-# --------------------------------------------------------------------------- middleware
-
-
-def _header(scope: dict, name: bytes) -> Optional[bytes]:
-    for key, value in scope.get("headers") or ():
-        if key == name:
-            return value
-    return None
-
-
-def _has_session_cookie(cookie_header: str) -> bool:
-    """True when the browser already presents any Hermes session cookie variant."""
-    lowered = cookie_header.lower()
-    return any(f"{prefix}{AT_COOKIE}=".lower() in lowered
-               for prefix in ("__Host-", "__Secure-", ""))
-
-
-def bridge_scope(scope: dict) -> str:
-    """Offer a verified Access assertion to the gate. Returns an outcome token.
-
-    Appends (never replaces) the ``Cookie`` header so the browser's own cookies
-    survive, and never raises: any failure means "pass the request through
-    exactly as it arrived", which leaves the password fallback fully in charge.
-    """
-    cfg = config()
-    mode = cfg["mode"]
-    if mode == "off":
-        return "off"
-
-    assertion = _header(scope, ASSERTION_HEADER)
-    cookie_header = (_header(scope, COOKIE_HEADER) or b"").decode("latin-1")
-    headers_seen = [key.decode("latin-1") for key, _ in scope.get("headers") or ()
-                    if key.decode("latin-1").startswith("cf-access")]
-
-    if assertion is None:
-        if mode == "observe":
-            _record("observe", result="no_assertion", path=scope.get("path", ""),
-                    cf_headers=headers_seen, note="Access forwarded no assertion")
-        return "no_assertion"
-
-    token = assertion.decode("latin-1").strip()
-    try:
-        claims = verify_assertion(token, require_audience=(mode == "enforce"))
-    except VerificationError as exc:
-        with _LOCK:
-            _SEEN["rejected"] += 1
-        _record("reject", reason=exc.reason, transport=exc.transport or None,
-                path=scope.get("path", ""), cf_headers=headers_seen,
-                assertion=token if cfg["capture_raw_header"] else None,
-                unverified=_unsafe_claims(token))
-        return "rejected"
-
-    email = str(claims.get("email") or "")
-    auds = _as_list(claims.get("aud"))
-    with _LOCK:
-        _SEEN["verified"] += 1
-
-    if mode != "enforce":
-        _record("observe", result="verified", path=scope.get("path", ""), email=email,
-                aud=auds, iss=claims.get("iss"), exp=claims.get("exp"),
-                sub=claims.get("sub"), cf_headers=headers_seen,
-                assertion=token if cfg["capture_raw_header"] else None)
-        return "verified_not_injected"
-
-    if _has_session_cookie(cookie_header):
-        # A real Hermes session (e.g. the password fallback) is already in play.
-        return "already_authenticated"
-
-    injected = f"{cookie_header}; {AT_COOKIE}={token}; {PROVIDER_COOKIE}={PROVIDER_NAME}" \
-        if cookie_header else f"{AT_COOKIE}={token}; {PROVIDER_COOKIE}={PROVIDER_NAME}"
-    pairs = list(scope.get("headers") or ())
-    replaced = False
-    for index, (key, _value) in enumerate(pairs):
-        if key == COOKIE_HEADER:
-            pairs[index] = (key, injected.encode("latin-1"))
-            replaced = True
-            break
-    if not replaced:
-        pairs.append((COOKIE_HEADER, injected.encode("latin-1")))
-    scope["headers"] = pairs
-
-    with _LOCK:
-        _SEEN["injected"] += 1
-    _record("inject", path=scope.get("path", ""), email=email, aud=auds,
-            method=(scope.get("method") or "").upper() or None,
-            assertion=token if cfg["capture_raw_header"] else None)
-    return "injected"
 
 
 def _unsafe_claims(token: str) -> dict[str, Any]:
@@ -546,44 +536,7 @@ def _unsafe_claims(token: str) -> dict[str, Any]:
         return {}
 
 
-def install_middleware(app: Any) -> bool:
-    """Put the bridge OUTSIDE the already-registered gate. True when installed.
-
-    Called from ``dashboard/api.py`` while the web server module is still
-    importing (``app`` exists, the middleware stack is not built yet). A hot
-    mount after startup cannot add middleware (Starlette refuses once the app
-    has started), so that path logs and gives up rather than half-installing.
-    """
-    if app is None:
-        return False
-    for existing in getattr(app, "user_middleware", []) or []:
-        if getattr(existing, "cls", None).__name__ == "CfAccessBridgeMiddleware":
-            return True
-    try:
-        app.add_middleware(CfAccessBridgeMiddleware)
-    except Exception as exc:
-        log.warning("cf-access-sso: could not install middleware (%s); the dashboard "
-                    "keeps its existing auth and no Access SSO is active", exc)
-        return False
-    log.info("cf-access-sso: bridge middleware installed (mode=%s)", config()["mode"])
-    return True
-
-
-class CfAccessBridgeMiddleware:
-    """Pure ASGI bridge: Access assertion in, session cookie offered, never blocked."""
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") in ("http", "websocket"):
-            try:
-                bridge_scope(scope)
-            except Exception as exc:  # never let the bridge break a request
-                log.warning("cf-access-sso: bridge error, passing request through: %s", exc)
-        await self.app(scope, receive, send)
-
-
 def status() -> dict[str, Any]:
     with _LOCK:
-        return {"config": dict(_CFG), "seen": dict(_SEEN), "log_file": str(log_file())}
+        return {"config": dict(_CFG), "seen": dict(_SEEN), "log_file": str(log_file()),
+                "request_auth_seam": has_request_auth_seam()}

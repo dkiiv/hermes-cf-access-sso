@@ -1,26 +1,18 @@
-"""Web-server entry point for cf-access-sso.
+"""Dashboard backend for cf-access-sso: one diagnostic route, nothing else.
 
-The dashboard imports this file while ``hermes_cli.web_server`` is still
-executing (its own module body mounts plugin APIs), which is the only moment the
-middleware stack can still be extended. So this module does three things and
-nothing else: load ``core``, read the plugin settings, install the bridge
-outside the auth gate.
-
-The router it exposes is diagnostic only. ``/api/plugins/cf-access-sso/status``
-sits behind the gate like any other API route and reports the resolved config
-plus the last verified/rejected/injected counters.
+``/api/plugins/cf-access-sso/status`` sits behind the auth gate like any other
+API route and reports the resolved config plus the verified / rejected /
+accepted / outage counters. The provider itself is registered by
+``__init__.py``; this file adds no middleware and imports no Hermes internals.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import logging
 import sys
 from pathlib import Path
 
 from fastapi import APIRouter
-
-log = logging.getLogger("cf-access-sso")
 
 _CORE_MODULE = "cf_access_sso_core"
 
@@ -41,13 +33,6 @@ def _load_core():
 
 core = _load_core()
 core.apply_settings()
-
-try:
-    import hermes_cli.web_server as _web_server
-
-    core.install_middleware(getattr(_web_server, "app", None))
-except Exception as exc:  # never take the dashboard down over the bridge
-    log.warning("cf-access-sso: middleware install failed: %s", exc)
 
 router = APIRouter()
 
