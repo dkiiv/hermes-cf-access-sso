@@ -281,6 +281,81 @@ def test_websocket_scopes_are_bridged_too():
     assert core.bridge_scope(scope) == "injected"
 
 
+def _gate_reads(scope):
+    """The access token Hermes's own cookie reader takes from *scope*."""
+    from hermes_cli.dashboard_auth.cookies import read_session_cookies
+    from starlette.requests import Request
+
+    return read_session_cookies(Request(dict(scope, type="http")))[0]
+
+
+def _https_scope(headers):
+    # ``server`` matters: without it (or a Host header) Starlette's URL has no
+    # scheme at all, and the gate's reader would silently take the HTTP path.
+    return dict(_scope(headers=headers), scheme="https", server=("dash.example.test", 443))
+
+
+def test_https_test_scopes_really_are_https():
+    from hermes_cli.dashboard_auth.cookies import detect_https
+    from starlette.requests import Request
+
+    assert detect_https(Request(_https_scope({}))) is True
+
+
+def test_https_injection_is_read_by_the_gate():
+    """Behind TLS (cloudflared sets X-Forwarded-Proto: https) Hermes > 0.22.5
+    reads only the __Host- name. 1.0.2 offered the bare name and looped on /login."""
+    _setup("enforce")
+    token = _token()
+    scope = _https_scope({"Cf-Access-Jwt-Assertion": token})
+    assert core.bridge_scope(scope) == "injected"
+    assert f"__Host-hermes_session_at={token}" in _cookie(scope)
+    assert _gate_reads(scope) == token
+
+
+def test_https_behind_a_proxy_prefix_is_read_by_the_gate():
+    _setup("enforce")
+    token = _token()
+    scope = _https_scope({"Cf-Access-Jwt-Assertion": token, "X-Forwarded-Prefix": "/hermes"})
+    assert core.bridge_scope(scope) == "injected"
+    assert _gate_reads(scope) == token
+
+
+def test_a_cookie_the_gate_ignores_does_not_block_the_bridge():
+    """A bare session cookie over HTTPS is invisible to a current gate, so it must
+    not count as 'already signed in' (else: no injection, no session, /login loop)."""
+    _setup("enforce")
+    token = _token()
+    scope = _https_scope({"Cf-Access-Jwt-Assertion": token,
+                          "Cookie": "hermes_session_at=stale"})
+    gate_sees_bare = _gate_reads(_https_scope({"Cookie": "hermes_session_at=stale"})) is not None
+    outcome = core.bridge_scope(scope)
+    if gate_sees_bare:  # Hermes <= 0.22.5 still read bare names over HTTPS
+        assert outcome == "already_authenticated"
+    else:
+        assert outcome == "injected"
+        assert _gate_reads(scope) == token
+
+
+def test_an_injection_the_gate_cannot_read_is_reported():
+    """If Hermes renames its session cookie again, the log must say so."""
+    _setup("enforce")
+    original = core._gate_access_cookie
+    calls = []
+
+    def fake(scope):
+        calls.append(1)
+        return None  # before: no session; after: still nothing the gate reads
+
+    try:
+        core._gate_access_cookie = fake
+        scope = _https_scope({"Cf-Access-Jwt-Assertion": _token()})
+        assert core.bridge_scope(scope) == "injected_unread"
+        assert len(calls) == 2
+    finally:
+        core._gate_access_cookie = original
+
+
 def test_middleware_never_raises_into_the_request():
     """A bridge bug must degrade to 'no SSO', never to a broken dashboard."""
     core.configure({"mode": "enforce", "team_domain": TEAM, "audience": [AUD],

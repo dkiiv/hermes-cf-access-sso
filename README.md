@@ -25,7 +25,10 @@ Two pieces. Neither one ever blocks a request.
 1. **Bridge** (`CfAccessBridgeMiddleware` in `core.py`). An ASGI middleware that
    sits in front of the dashboard's auth gate. If a request carries an Access
    assertion and the assertion verifies, the bridge adds it to the request's
-   `Cookie` header as `hermes_session_at`, the cookie the gate already reads. A
+   `Cookie` header as `hermes_session_at`, the cookie the gate already reads,
+   under every name the gate may look for (`__Host-`, `__Secure-`, bare). Over
+   HTTPS the gate reads only the prefixed name its own setter writes. The bridge
+   then checks with Hermes's own cookie reader that the gate will see it. A
    request without a valid assertion passes through unchanged.
 2. **Provider** (`CfAccessProvider` in `core.py`). A `DashboardAuthProvider` the
    gate calls to check the session cookie. It verifies the token again on its
@@ -111,7 +114,8 @@ login), the bridge leaves it alone.
   (Cloudflare's public keys for your team) at most once per key every 5
   minutes.
 - **Files:** appends JSON lines to `<HERMES_HOME>/logs/cf-access-sso.log`
-  (`inject`, `reject` with a reason, `observe`). Tokens are not written unless
+  (`inject`, `reject` with a reason, `observe`, and `inject_unread` if a Hermes
+  update stops the gate reading the injected cookie). Tokens are not written unless
   `capture_raw_header` is on.
 - **Config:** reads its own `plugins.entries.cf-access-sso.settings` from
   `config.yaml`.
@@ -191,6 +195,8 @@ behind the gate like any other API route.
   ran on.
 - The unit tests also pass against the `v0.22.5` release tag (Python 3.14.4,
   PyJWT 2.15.1, cryptography 50.0.1). CI runs that setup.
+- 1.0.3: unit and real-gate tests pass against `v0.22.5` and `v0.23.5`
+  (Python 3.14.9). CI runs both tags.
 
 Checked against a live dashboard behind Cloudflare Access with a real Access
 assertion on 2026-11-05:
@@ -230,8 +236,16 @@ With an existing Hermes install:
 PYTHONPATH=~/.hermes/hermes-agent ~/.hermes/hermes-agent/venv/bin/python tests/test_cf_access_sso.py
 ```
 
-The file runs without pytest and prints `35 passed, 0 failed`. With pytest
-available:
+The file runs without pytest and prints `40 passed, 0 failed`.
+`tests/test_real_gate.py` runs the bridge in front of Hermes's real dashboard
+app and auth gate (over https and http) in a child process with a throwaway
+`HERMES_HOME`, so it never touches a real install:
+
+```bash
+PYTHONPATH=~/.hermes/hermes-agent ~/.hermes/hermes-agent/venv/bin/python tests/test_real_gate.py
+```
+
+With pytest available:
 
 ```bash
 python -m pytest tests -q
@@ -241,22 +255,31 @@ In a clean environment (this is what CI does). Hermes pins its dependencies
 in `uv.lock`, so install it with `uv sync`, not `pip install`:
 
 ```bash
-git clone --depth 1 --branch v0.22.5 https://github.com/NousResearch/hermes-agent
+git clone --depth 1 --branch v0.23.5 https://github.com/NousResearch/hermes-agent
 (cd hermes-agent && uv sync --frozen -p 3.14 && uv pip install -p .venv/bin/python pytest)
 hermes-agent/.venv/bin/python -m pytest tests -q
 ```
 
 ## Limits
 
-- It depends on dashboard internals: the `hermes_session_at` cookie name, and
+- It depends on dashboard internals: the `hermes_session_at` cookie names, and
   the dashboard importing plugin APIs early enough to add middleware. After a
-  `hermes update`, run the tests. If login breaks, use the password and check
-  the log.
+  `hermes update`, run both test files. If login breaks, use the password and
+  check the log (`inject_unread` means the cookie names changed again).
 - One Access application per dashboard. Several `aud` values are accepted, but
   they all have to belong to one team.
 
 ## Changes
 
+- **1.0.3** (2026-12-01): Access login works again on Hermes v0.23.x. Since
+  hermes-agent #136773 the gate reads only the `__Host-` (or, behind a proxy
+  prefix, `__Secure-`) session cookie over HTTPS. 1.0.2 offered the bare name,
+  so behind cloudflared the gate saw no session and the browser looped on
+  `/login`. The bridge now offers every variant, asks Hermes's own cookie reader
+  whether a browser cookie counts as a session (a bare one over HTTPS no longer
+  blocks the bridge), and logs `inject_unread` if the gate still can't read what
+  it offered. New `tests/test_real_gate.py` drives the real gate; it fails on
+  1.0.2.
 - **1.0.2** (2026-11-29): the default log path comes from Hermes's
   `get_hermes_home()`, so it follows the active profile instead of reading
   `HERMES_HOME` directly.

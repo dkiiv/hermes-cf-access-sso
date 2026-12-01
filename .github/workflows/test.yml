@@ -10,11 +10,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [v0.22.5, v0.23.5]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check out Hermes Agent v0.22.5
-        run: git clone --depth 1 --branch v0.22.5 https://github.com/NousResearch/hermes-agent hermes-agent
+      - name: Check out Hermes Agent ${{ matrix.hermes }}
+        run: git clone --depth 1 --branch ${{ matrix.hermes }} https://github.com/NousResearch/hermes-agent hermes-agent
 
       - uses: astral-sh/setup-uv@v6
 

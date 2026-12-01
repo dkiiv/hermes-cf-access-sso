@@ -24,7 +24,9 @@ Two pieces, both additive:
   verifies (signature against the team JWKS, pinned ``iss``, pinned ``aud`` when
   configured, expiry, and an email on ``allowed_emails``), it appends that
   assertion to the request's ``Cookie`` header as ``hermes_session_at``, the
-  cookie the gate already knows how to read. Nothing is ever blocked here: a
+  cookie the gate already knows how to read, under every name variant the gate
+  may look for (``__Host-``, ``__Secure-``, bare: over HTTPS Hermes reads only the
+  prefixed name its own setter would write). Nothing is ever blocked here: a
   request without a valid assertion is passed through untouched, so the normal
   gate (and the password fallback) still runs.
 * ``CfAccessProvider``: the ``DashboardAuthProvider`` that the gate then calls
@@ -63,10 +65,15 @@ log = logging.getLogger("cf-access-sso")
 PROVIDER_NAME = "cfaccess"
 PLUGIN_NAME = "cf-access-sso"
 
-#: Cookie the gate reads (``hermes_cli/dashboard_auth/cookies.py``). The reader
-#: tries ``__Host-``/``__Secure-``/bare, so the bare name always resolves.
+#: Cookie the gate reads (``hermes_cli/dashboard_auth/cookies.py``). Over plain
+#: HTTP the reader tries ``__Host-``/``__Secure-``/bare. Over HTTPS (Hermes after
+#: v0.22.5, i.e. behind any TLS-terminating proxy) it reads ONLY the name its own
+#: setter writes: ``__Host-``, or ``__Secure-`` behind an ``X-Forwarded-Prefix``.
+#: The bridge therefore offers every variant; whichever one the gate reads holds
+#: the same verified assertion.
 AT_COOKIE = "hermes_session_at"
 PROVIDER_COOKIE = "hermes_session_provider"
+_COOKIE_PREFIXES = ("__Host-", "__Secure-", "")
 
 ASSERTION_HEADER = b"cf-access-jwt-assertion"
 COOKIE_HEADER = b"cookie"
@@ -454,11 +461,39 @@ def _header(scope: dict, name: bytes) -> Optional[bytes]:
     return None
 
 
-def _has_session_cookie(cookie_header: str) -> bool:
-    """True when the browser already presents any Hermes session cookie variant."""
+_UNKNOWN = object()
+
+
+def _gate_access_cookie(scope: dict) -> Any:
+    """The access-token cookie the gate itself would read from *scope*.
+
+    Uses Hermes's own reader so the bridge and the gate can't disagree about
+    cookie names again (they did once: Hermes stopped reading bare names over
+    HTTPS). Returns the value, ``None`` when the gate would see no session, or
+    ``_UNKNOWN`` when the reader isn't importable or fails.
+    """
+    try:
+        from hermes_cli.dashboard_auth.cookies import read_session_cookies
+        from starlette.requests import Request
+
+        # Request() only takes http scopes; a websocket scope reads the same.
+        return read_session_cookies(Request(dict(scope, type="http")))[0]
+    except Exception:
+        return _UNKNOWN
+
+
+def _has_session_cookie(scope: dict, cookie_header: str) -> bool:
+    """True when the browser already presents a session cookie the gate will read.
+
+    A cookie the gate ignores (a bare name over HTTPS, a planted ``__Secure-``
+    one) doesn't count, or it would block the bridge and loop the browser on
+    ``/login``.
+    """
+    at = _gate_access_cookie(scope)
+    if at is not _UNKNOWN:
+        return at is not None
     lowered = cookie_header.lower()
-    return any(f"{prefix}{AT_COOKIE}=".lower() in lowered
-               for prefix in ("__Host-", "__Secure-", ""))
+    return any(f"{prefix}{AT_COOKIE}=".lower() in lowered for prefix in _COOKIE_PREFIXES)
 
 
 def bridge_scope(scope: dict) -> str:
@@ -508,12 +543,13 @@ def bridge_scope(scope: dict) -> str:
                 assertion=token if cfg["capture_raw_header"] else None)
         return "verified_not_injected"
 
-    if _has_session_cookie(cookie_header):
+    if _has_session_cookie(scope, cookie_header):
         # A real Hermes session (e.g. the password fallback) is already in play.
         return "already_authenticated"
 
-    injected = f"{cookie_header}; {AT_COOKIE}={token}; {PROVIDER_COOKIE}={PROVIDER_NAME}" \
-        if cookie_header else f"{AT_COOKIE}={token}; {PROVIDER_COOKIE}={PROVIDER_NAME}"
+    offered = "; ".join(f"{prefix}{AT_COOKIE}={token}; {prefix}{PROVIDER_COOKIE}={PROVIDER_NAME}"
+                        for prefix in _COOKIE_PREFIXES)
+    injected = f"{cookie_header}; {offered}" if cookie_header else offered
     pairs = list(scope.get("headers") or ())
     replaced = False
     for index, (key, _value) in enumerate(pairs):
@@ -524,6 +560,18 @@ def bridge_scope(scope: dict) -> str:
     if not replaced:
         pairs.append((COOKIE_HEADER, injected.encode("latin-1")))
     scope["headers"] = pairs
+
+    # Prove the gate will actually read what was offered. If a future Hermes
+    # renames its session cookie, say so in the log instead of looping on /login.
+    seen_by_gate = _gate_access_cookie(scope)
+    if seen_by_gate is not _UNKNOWN and seen_by_gate != token:
+        with _LOCK:
+            _SEEN["unread"] = _SEEN.get("unread", 0) + 1
+        _record("inject_unread", path=scope.get("path", ""), email=email,
+                scheme=scope.get("scheme"),
+                note="the gate does not read the injected cookie; Hermes changed its "
+                     "session cookie names, so Access SSO cannot log in")
+        return "injected_unread"
 
     with _LOCK:
         _SEEN["injected"] += 1

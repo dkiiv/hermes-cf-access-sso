@@ -1,5 +1,5 @@
 name: cf-access-sso
-version: 1.0.2
+version: 1.0.3
 description: "Passwordless dashboard login behind Cloudflare Access. Verifies the Cf-Access-Jwt-Assertion header that Access forwards (team certs, pinned iss and aud, email allowlist) and hands it to the dashboard auth gate as the session. Additive: the password provider stays as the fallback for requests that arrive without an Access identity."
 author: "dkiiv"
 kind: backend
